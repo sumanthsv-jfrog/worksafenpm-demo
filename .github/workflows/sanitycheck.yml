@@ -8,28 +8,25 @@ on:
         required: false
         default: 'https://psblr.jfrog.io'
         type: string
-  #schedule:
-   # - cron: '0 6 * * *'    # daily at 06:00 UTC
 
 permissions:
   id-token: write
   contents: read
 
-env:
-  JF_URL: ${{ inputs.jf_url || 'https://psblr.jfrog.io' }}
-  OIDC_PROVIDER: 'cba-github-oidc'
-  OIDC_AUDIENCE: 'cba-github-oidc'
-  SANITY_REPO: 'sanity-checks-generic-local'
-  SAMPLE_FILE: 'samples/sanity-test.txt'
-
 jobs:
   artifactory-sanity:
     runs-on: ubuntu-latest
+    env:
+      JF_URL: ${{ inputs.jf_url || 'https://psblr.jfrog.io' }}
+      OIDC_PROVIDER: 'cba-github-oidc'
+      OIDC_AUDIENCE: 'cba-github-oidc'
+      SANITY_REPO: 'sanity-checks-generic-local'
+      SAMPLE_FILE: 'samples/sanity-test.txt'
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
+        
       - name: Setup JFrog CLI (OIDC)
         id: setup-jfrog-cli
         uses: jfrog/setup-jfrog-cli@v4
