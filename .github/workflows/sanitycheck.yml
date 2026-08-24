@@ -1,0 +1,177 @@
+name: "JFrog Sanity - Artifactory"
+
+on:
+  workflow_dispatch:
+    inputs:
+      jf_url:
+        description: 'JFrog Platform URL'
+        required: false
+        default: 'https://psblr.jfrog.io'
+        type: string
+  #schedule:
+   # - cron: '0 6 * * *'    # daily at 06:00 UTC
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  JF_URL: ${{ inputs.jf_url || 'https://psblr.jfrog.io' }}
+  OIDC_PROVIDER: 'cba-github-oidc'
+  OIDC_AUDIENCE: 'cba-github-oidc'
+  SANITY_REPO: 'sanity-checks-generic-local'
+  SAMPLE_FILE: 'samples/sanity-test.txt'
+
+jobs:
+  artifactory-sanity:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ─────────────────────────────────────────────────────────────
+      # Setup
+      # ─────────────────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JFrog CLI (OIDC)
+        id: setup-jfrog-cli
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ env.JF_URL }}
+         with:
+           oidc-provider-name: ${{ env.OIDC_PROVIDER }}
+           oidc-audience: ${{ env.OIDC_AUDIENCE }}
+
+      - name: Export access token for curl
+        run: |
+          echo "::add-mask::${{ steps.setup-jfrog-cli.outputs.oidc-token }}"
+          echo "JF_ACCESS_TOKEN=${{ steps.setup-jfrog-cli.outputs.oidc-token }}" >> $GITHUB_ENV
+
+      - name: Init results file
+        run: |
+          echo "## 🐸 JFrog Artifactory Sanity Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Platform:** \`$JF_URL\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Run ID:** \`${{ github.run_id }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+
+      # ─────────────────────────────────────────────────────────────
+      # Layer 1: Raw API pings (infra + API contract)
+      # ─────────────────────────────────────────────────────────────
+      - name: 🩺 Artifactory ping
+        run: |
+          curl -sS -f -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            "$JF_URL/artifactory/api/system/ping"
+          echo "| Artifactory ping | ✅ |" >> $GITHUB_STEP_SUMMARY
+
+      - name: 🩺 Artifactory version
+        run: |
+          VERSION=$(curl -sS -f -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            "$JF_URL/artifactory/api/system/version" | jq -r '.version')
+          echo "Artifactory version: $VERSION"
+          echo "| Artifactory version | ✅ \`$VERSION\` |" >> $GITHUB_STEP_SUMMARY
+
+      - name: 🩺 Artifactory readiness
+        run: |
+          curl -sS -f -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            "$JF_URL/artifactory/api/v1/system/readiness"
+          echo "| Artifactory readiness | ✅ |" >> $GITHUB_STEP_SUMMARY
+
+      - name: 🩺 Access ping
+        run: |
+          curl -sS -f -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            "$JF_URL/access/api/v1/system/ping"
+          echo "| Access ping | ✅ |" >> $GITHUB_STEP_SUMMARY
+
+      - name: 🩺 License status
+        run: |
+          LICENSE_TYPE=$(curl -sS -f -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            "$JF_URL/artifactory/api/system/licenses" | jq -r '.type')
+          echo "License type: $LICENSE_TYPE"
+          echo "| License valid | ✅ \`$LICENSE_TYPE\` |" >> $GITHUB_STEP_SUMMARY
+
+      # ─────────────────────────────────────────────────────────────
+      # Layer 2: Repository operations
+      # ─────────────────────────────────────────────────────────────
+      - name: 📦 List repositories
+        run: |
+          COUNT=$(curl -sS -f -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            "$JF_URL/artifactory/api/repositories" | jq 'length')
+          echo "Repository count: $COUNT"
+          echo "| Repository list | ✅ \`$COUNT repos\` |" >> $GITHUB_STEP_SUMMARY
+
+      - name: 📦 Verify sanity repo exists
+        run: |
+          curl -sS -f -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            "$JF_URL/artifactory/api/repositories/$SANITY_REPO" | jq '{key, type, packageType}'
+          echo "| Sanity repo exists | ✅ \`$SANITY_REPO\` |" >> $GITHUB_STEP_SUMMARY
+
+      # ─────────────────────────────────────────────────────────────
+      # Layer 3: Upload / download round-trip via jf CLI
+      # ─────────────────────────────────────────────────────────────
+      - name: ⬆️  Upload sample file
+        run: |
+          jf rt upload \
+            "$SAMPLE_FILE" \
+            "$SANITY_REPO/ci/${{ github.run_id }}/" \
+            --detailed-summary
+          echo "| Upload | ✅ |" >> $GITHUB_STEP_SUMMARY
+
+      - name: 🔍 Verify artifact metadata (storage API)
+        run: |
+          curl -sS -f -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            "$JF_URL/artifactory/api/storage/$SANITY_REPO/ci/${{ github.run_id }}/sanity-test.txt" \
+            | jq '{repo, path, size, checksums}'
+          echo "| Storage metadata | ✅ |" >> $GITHUB_STEP_SUMMARY
+
+      - name: ⬇️  Download the file back
+        run: |
+          mkdir -p downloaded
+          jf rt download \
+            "$SANITY_REPO/ci/${{ github.run_id }}/sanity-test.txt" \
+            downloaded/ \
+            --flat=true \
+            --fail-no-op
+          echo "| Download | ✅ |" >> $GITHUB_STEP_SUMMARY
+
+      - name: ✅ Verify checksum matches
+        run: |
+          ORIGINAL=$(sha256sum "$SAMPLE_FILE" | awk '{print $1}')
+          DOWNLOADED=$(sha256sum downloaded/sanity-test.txt | awk '{print $1}')
+          echo "Original:   $ORIGINAL"
+          echo "Downloaded: $DOWNLOADED"
+          if [ "$ORIGINAL" != "$DOWNLOADED" ]; then
+            echo "❌ Checksum mismatch!"
+            echo "| Checksum verify | ❌ MISMATCH |" >> $GITHUB_STEP_SUMMARY
+            exit 1
+          fi
+          echo "| Checksum verify | ✅ |" >> $GITHUB_STEP_SUMMARY
+
+      - name: 🔎 Search uploaded artifact (jf CLI)
+        run: |
+          jf rt search "$SANITY_REPO/ci/${{ github.run_id }}/*"
+          echo "| Search (CLI) | ✅ |" >> $GITHUB_STEP_SUMMARY
+
+      - name: 🔎 AQL query
+        run: |
+          curl -sS -f -H "Authorization: Bearer $JF_ACCESS_TOKEN" \
+            -H "Content-Type: text/plain" \
+            -d "items.find({\"repo\":\"$SANITY_REPO\",\"path\":{\"\$match\":\"ci/${{ github.run_id }}*\"}})" \
+            "$JF_URL/artifactory/api/search/aql" | jq '.results | length'
+          echo "| AQL search | ✅ |" >> $GITHUB_STEP_SUMMARY
+
+
+      # ─────────────────────────────────────────────────────────────
+      # Final status
+      # ─────────────────────────────────────────────────────────────
+      - name: Final summary
+        if: always()
+        run: |
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ job.status }}" = "success" ]; then
+            echo "### ✅ All Artifactory sanity checks passed" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "### ❌ Some Artifactory sanity checks failed" >> $GITHUB_STEP_SUMMARY
+          fi
